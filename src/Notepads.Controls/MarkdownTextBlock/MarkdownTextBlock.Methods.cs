@@ -301,7 +301,21 @@ namespace Notepads.Controls
                 var result = eventArgs.Handled;
                 if (UseSyntaxHighlighting && !result && codeLanguage != null)
                 {
-                    var language = Languages.FindById(codeLanguage);
+                    var normalized = codeLanguage.Trim().ToLowerInvariant();
+                    if (normalized.StartsWith("language-")) normalized = normalized.Substring("language-".Length);
+                    var aliases = normalized == "cpp" || normalized == "c++" || normalized == "cxx" ? new[] { "C++", "cpp" } :
+                        normalized == "python" || normalized == "py" || normalized == "python3" ? new[] { "Python", "python" } :
+                        normalized == "cs" || normalized == "csharp" ? new[] { "C#", "csharp" } :
+                        normalized == "js" || normalized == "javascript" ? new[] { "JavaScript", "javascript" } :
+                        normalized == "ts" || normalized == "typescript" ? new[] { "TypeScript", "typescript" } :
+                        normalized == "sh" || normalized == "shell" || normalized == "bash" ? new[] { "Shell", "Bash", "bash" } :
+                        normalized == "yml" ? new[] { "YAML", "yaml" } :
+                        normalized == "md" ? new[] { "Markdown", "markdown" } : new[] { normalized };
+                    var language = Languages.FindById(aliases[0]);
+                    for (var i = 1; language == null && i < aliases.Length; i++)
+                    {
+                        language = Languages.FindById(aliases[i]);
+                    }
                     if (language != null)
                     {
                         RichTextBlockFormatter formatter;
@@ -337,6 +351,7 @@ namespace Notepads.Controls
             {
                 return false;
             }
+
         }
 
         /// <summary>

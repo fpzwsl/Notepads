@@ -21,7 +21,7 @@ namespace Notepads.Controls.TextEditor
         };
 
         private static readonly Regex SyntaxTokenRegex = new Regex(
-            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?\*/|#[^\r\n]*|<!--[\s\S]*?-->)|(?<string>""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(?<number>\b(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|\d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?)(?:[fFdDmMlLuU]+)?\b)|(?<keyword>\b(?:abstract|as|async|await|break|case|catch|class|const|continue|def|delete|do|else|enum|export|extends|false|finally|for|from|function|get|if|implements|import|in|interface|is|let|lock|namespace|new|null|of|override|package|private|protected|public|readonly|return|sealed|set|static|struct|switch|this|throw|throws|true|try|typeof|using|var|virtual|void|while|with|yield|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|AND|OR|NOT|NULL)\b)|(?<type>\b(?:bool|boolean|byte|char|decimal|double|dynamic|float|int|long|object|sbyte|short|string|uint|ulong|ushort|void|var|List|Dictionary|Task|String|Integer|Number|Boolean)\b)",
+            @"(?<url>https?://[^\s<>""']+)|(?<comment>//[^\r\n]*|/\*[\s\S]*?\*/|#[^\r\n]*|<!--[\s\S]*?-->)|(?<string>""(?:\\.|[^""\\])*""|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(?<number>\b(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|\d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?)(?:[fFdDmMlLuU]+)?\b)|(?<keyword>\b(?:abstract|as|async|await|break|case|catch|class|const|continue|def|delete|do|else|enum|export|extends|false|finally|for|from|function|get|if|implements|import|in|interface|is|let|lock|namespace|new|null|of|override|package|private|protected|public|readonly|return|sealed|set|static|struct|switch|this|throw|throws|true|try|typeof|using|var|virtual|void|while|with|yield|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|AND|OR|NOT|NULL)\b)|(?<type>\b(?:bool|boolean|byte|char|decimal|double|dynamic|float|int|long|object|sbyte|short|string|uint|ulong|ushort|void|var|List|Dictionary|Task|String|Integer|Number|Boolean)\b)",
             RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         private DispatcherTimer _syntaxHighlightTimer;
@@ -98,7 +98,8 @@ namespace Notepads.Controls.TextEditor
                 {
                     foreach (Match token in SyntaxTokenRegex.Matches(text))
                     {
-                        var group = token.Groups["comment"].Success ? "comment" :
+                        var group = token.Groups["url"].Success ? "url" :
+                            token.Groups["comment"].Success ? "comment" :
                             token.Groups["string"].Success ? "string" :
                             token.Groups["number"].Success ? "number" :
                             token.Groups["keyword"].Success ? "keyword" : "type";
@@ -130,6 +131,7 @@ namespace Notepads.Controls.TextEditor
                 case "number": return dark ? Color.FromArgb(255, 181, 206, 168) : Color.FromArgb(255, 9, 134, 88);
                 case "keyword": return dark ? Color.FromArgb(255, 86, 156, 214) : Color.FromArgb(255, 0, 0, 255);
                 case "type": return dark ? Color.FromArgb(255, 78, 201, 176) : Color.FromArgb(255, 43, 145, 175);
+                case "url": return dark ? Color.FromArgb(255, 86, 156, 214) : Color.FromArgb(255, 0, 102, 204);
                 default:
                     try { return (Color)Application.Current.Resources[dark ? "SystemBaseHighColor" : "SystemBaseHighColor"]; }
                     catch { return dark ? Colors.White : Colors.Black; }

@@ -7,6 +7,7 @@ namespace Notepads.Controls.TextEditor
 {
     using System;
     using System.Collections.Generic;
+    using System.Text.RegularExpressions;
     using System.Threading.Tasks;
     using Notepads.Commands;
     using Notepads.Extensions;
@@ -142,6 +143,7 @@ namespace Notepads.Controls.TextEditor
 
             SetDefaultTabStopAndLineSpacing(FontFamily, FontSize);
             PointerWheelChanged += OnPointerWheelChanged;
+            PointerPressed += OnPointerPressed;
             LostFocus += OnLostFocus;
             Loaded += OnLoaded;
 
@@ -203,6 +205,7 @@ namespace Notepads.Controls.TextEditor
             SelectionChanging -= OnSelectionChanging;
             DisposeLineNumberUpdates();
             PointerWheelChanged -= OnPointerWheelChanged;
+            PointerPressed -= OnPointerPressed;
             LostFocus -= OnLostFocus;
             Loaded -= OnLoaded;
 
@@ -392,6 +395,42 @@ namespace Notepads.Controls.TextEditor
         {
             ScheduleLineNumbersRendering();
             ScheduleSyntaxHighlighting();
+        }
+
+        private async void OnPointerPressed(object sender, PointerRoutedEventArgs args)
+        {
+            if (!Window.Current.CoreWindow.GetKeyState(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down) ||
+                args.GetCurrentPoint(this).Properties.PointerUpdateKind != Windows.UI.Input.PointerUpdateKind.LeftButtonPressed)
+            {
+                return;
+            }
+
+            try
+            {
+                var point = args.GetCurrentPoint(this).Position;
+                var hit = Document.GetRangeFromPoint(point, PointOptions.ClientCoordinates);
+                var text = GetText();
+                var position = Math.Min(hit.StartPosition, text.Length);
+                var urlMatch = Regex.Match(text, @"https?://[^\s<>""']+");
+                while (urlMatch.Success)
+                {
+                    if (position >= urlMatch.Index && position <= urlMatch.Index + urlMatch.Length)
+                    {
+                        var url = urlMatch.Value.TrimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}');
+                        if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                        {
+                            await Launcher.LaunchUriAsync(uri);
+                            args.Handled = true;
+                        }
+                        return;
+                    }
+                    urlMatch = urlMatch.NextMatch();
+                }
+            }
+            catch (Exception ex)
+            {
+                LoggingService.LogError($"[{nameof(TextEditorCore)}] Failed to open URL: {ex.Message}");
+            }
         }
 
         private void OnSelectionChanging(RichEditBox sender, RichEditBoxSelectionChangingEventArgs args)
