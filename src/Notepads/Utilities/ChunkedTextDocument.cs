@@ -19,7 +19,10 @@ namespace Notepads.Utilities
     /// </summary>
     public sealed class ChunkedTextDocument : IDisposable
     {
-        public const int DefaultChunkSize = 1024 * 1024;
+        // Native text controls lay out the entire string, even in a virtualized list.
+        // Bound both bytes and lines so a single item cannot stall the UI thread.
+        public const int DefaultChunkSize = 16 * 1024;
+        private const int MaximumLinesPerChunk = 128;
         private const int DefaultCacheCapacity = 8;
         private const int ReadBufferSize = 128 * 1024;
 
@@ -33,7 +36,7 @@ namespace Notepads.Utilities
         private readonly Dictionary<int, string> _modifiedChunks = new Dictionary<int, string>();
         private readonly SemaphoreSlim _cacheLock = new SemaphoreSlim(1, 1);
 
-        private bool _disposed;
+        private volatile bool _disposed;
 
         private ChunkedTextDocument(
             StorageFile sourceFile,
@@ -93,7 +96,7 @@ namespace Notepads.Utilities
             if (cacheCapacity <= 0) throw new ArgumentOutOfRangeException(nameof(cacheCapacity));
 
             var properties = await sourceFile.GetBasicPropertiesAsync();
-            var chunks = await BuildChunkIndexAsync(sourceFile, encoding, chunkSize).ConfigureAwait(false);
+            var chunks = await Task.Run(() => BuildChunkIndexAsync(sourceFile, encoding, chunkSize)).ConfigureAwait(false);
             var hasByteOrderMark = await HasByteOrderMarkAsync(sourceFile, encoding).ConfigureAwait(false);
 
             return new ChunkedTextDocument(sourceFile, encoding, chunks, cacheCapacity, hasByteOrderMark)
@@ -110,6 +113,7 @@ namespace Notepads.Utilities
             await _cacheLock.WaitAsync();
             try
             {
+                ThrowIfDisposed();
                 if (_modifiedChunks.TryGetValue(index, out var modified)) return modified;
                 if (_cache.TryGetValue(index, out var cached))
                 {
@@ -128,6 +132,7 @@ namespace Notepads.Utilities
             await _cacheLock.WaitAsync();
             try
             {
+                ThrowIfDisposed();
                 if (_modifiedChunks.TryGetValue(index, out var modified)) return modified;
                 if (_cache.TryGetValue(index, out var cached)) return cached.Value.Content;
 
@@ -160,6 +165,7 @@ namespace Notepads.Utilities
             await _cacheLock.WaitAsync();
             try
             {
+                ThrowIfDisposed();
                 _modifiedChunks[index] = content;
                 if (_cache.TryGetValue(index, out var cached))
                 {
@@ -191,6 +197,7 @@ namespace Notepads.Utilities
             await _cacheLock.WaitAsync();
             try
             {
+                ThrowIfDisposed();
                 modifiedChunks = new Dictionary<int, string>(_modifiedChunks);
             }
             finally
@@ -227,12 +234,21 @@ namespace Notepads.Utilities
 
         public void Dispose()
         {
-            if (_disposed) return;
-            _cacheLock.Dispose();
-            _cache.Clear();
-            _leastRecentlyUsed.Clear();
-            _modifiedChunks.Clear();
-            _disposed = true;
+            // A viewport read may still be completing when its tab is closed. Keep the
+            // semaphore alive until those readers have released it.
+            _cacheLock.Wait();
+            try
+            {
+                if (_disposed) return;
+                _disposed = true;
+                _cache.Clear();
+                _leastRecentlyUsed.Clear();
+                _modifiedChunks.Clear();
+            }
+            finally
+            {
+                _cacheLock.Release();
+            }
         }
 
         private async Task<string> ReadChunkAsync(Chunk chunk, bool detectByteOrderMark)
@@ -256,6 +272,9 @@ namespace Notepads.Utilities
             var currentOffset = 0L;
             var position = 0L;
             var lineFeedMatchLength = 0;
+            var lineCount = 0;
+            var lastLineEnd = 0L;
+            uint previousBytes = 0;
 
             using (var stream = await file.OpenStreamForReadAsync().ConfigureAwait(false))
             {
@@ -265,32 +284,41 @@ namespace Notepads.Utilities
                     for (var offset = 0; offset < bytesRead; offset++, position++)
                     {
                         var value = buffer[offset];
+                        if (position - currentOffset >= chunkSize)
+                        {
+                            // Prefer whole lines. For a very long line, split only between
+                            // characters, preserving UTF-16 surrogate pairs and CRLF.
+                            var boundary = lastLineEnd > currentOffset ? lastLineEnd :
+                                lineFeedMatchLength == 0 && IsChunkBoundary(value, position, encoding, previousBytes)
+                                    ? position : currentOffset;
+                            if (boundary > currentOffset)
+                            {
+                                chunks.Add(new Chunk(currentOffset, checked((int)(boundary - currentOffset))));
+                                currentOffset = boundary;
+                                lineCount = 0;
+                            }
+                        }
+
                         lineFeedMatchLength = value == lineFeed[lineFeedMatchLength]
                             ? lineFeedMatchLength + 1
                             : value == lineFeed[0] ? 1 : 0;
 
-                        var chunkLength = position + 1 - currentOffset;
                         if (lineFeedMatchLength == lineFeed.Length)
                         {
-                            if (chunkLength >= chunkSize &&
-                                IsCharacterBoundary(position + 1 - lineFeed.Length, encoding))
+                            if (IsCharacterBoundary(position + 1 - lineFeed.Length, encoding))
                             {
-                                chunks.Add(new Chunk(currentOffset, checked((int)chunkLength)));
-                                currentOffset = position + 1;
+                                lastLineEnd = position + 1;
+                                if (++lineCount >= MaximumLinesPerChunk)
+                                {
+                                    chunks.Add(new Chunk(currentOffset, checked((int)(lastLineEnd - currentOffset))));
+                                    currentOffset = lastLineEnd;
+                                    lineCount = 0;
+                                }
                             }
 
                             lineFeedMatchLength = 0;
                         }
-                        else if (chunkLength >= chunkSize && lineFeedMatchLength == 0 &&
-                                 IsChunkBoundary(buffer[offset], position, encoding))
-                        {
-                            var lengthBeforeCurrentCharacter = checked((int)(position - currentOffset));
-                            if (lengthBeforeCurrentCharacter > 0)
-                            {
-                                chunks.Add(new Chunk(currentOffset, lengthBeforeCurrentCharacter));
-                                currentOffset = position;
-                            }
-                        }
+                        previousBytes = (previousBytes << 8) | value;
                     }
                 }
             }
@@ -307,8 +335,31 @@ namespace Notepads.Utilities
             return chunks;
         }
 
-        private static bool IsChunkBoundary(byte value, long position, Encoding encoding)
+        private static bool IsChunkBoundary(byte value, long position, Encoding encoding, uint previousBytes)
         {
+            if (!IsCharacterBoundary(position, encoding)) return false;
+
+            var previousCharacter = previousBytes & 0xFF;
+            if (encoding.CodePage == Encoding.Unicode.CodePage)
+            {
+                previousCharacter = ((previousBytes & 0xFF) << 8) | ((previousBytes >> 8) & 0xFF);
+            }
+            else if (encoding.CodePage == Encoding.BigEndianUnicode.CodePage)
+            {
+                previousCharacter = previousBytes & 0xFFFF;
+            }
+            else if (encoding.CodePage == Encoding.UTF32.CodePage)
+            {
+                previousCharacter = (previousBytes >> 24) | ((previousBytes >> 8) & 0xFF00) |
+                                    ((previousBytes << 8) & 0xFF0000) | (previousBytes << 24);
+            }
+            else if (encoding.CodePage == 12001)
+            {
+                previousCharacter = previousBytes;
+            }
+
+            if (previousCharacter == '\r' || (previousCharacter >= 0xD800 && previousCharacter <= 0xDBFF)) return false;
+
             if (encoding is UTF8Encoding)
             {
                 return (value & 0xC0) != 0x80;

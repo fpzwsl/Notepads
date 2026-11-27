@@ -6,19 +6,40 @@
     <ListView x:Name="ChunkList"
               IsItemClickEnabled="False"
               SelectionMode="None"
+              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+              ScrollViewer.HorizontalScrollMode="Disabled"
               ShowsScrollingPlaceholders="True"
               ContainerContentChanging="ChunkList_ContainerContentChanging">
+        <ListView.ItemsPanel>
+            <ItemsPanelTemplate>
+                <ItemsStackPanel CacheLength="0.5"/>
+            </ItemsPanelTemplate>
+        </ListView.ItemsPanel>
+        <ListView.ItemContainerStyle>
+            <Style TargetType="ListViewItem">
+                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                <Setter Property="Padding" Value="0"/>
+            </Style>
+        </ListView.ItemContainerStyle>
         <ListView.ItemTemplate>
             <DataTemplate>
                 <TextBox Text="{Binding Text, Mode=OneWay}"
+                         Header="{Binding LoadError}"
+                         MinHeight="{Binding EstimatedHeight}"
+                         IsEnabled="{Binding IsLoaded}"
                          AcceptsReturn="True"
+                         IsSpellCheckEnabled="False"
+                         IsTextPredictionEnabled="False"
                          TextWrapping="NoWrap"
+                         ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                         ScrollViewer.VerticalScrollBarVisibility="Disabled"
                          BorderThickness="0"
                          Padding="6,6,10,6"
                          FontFamily="{ThemeResource ContentControlThemeFontFamily}"
                          FontSize="{ThemeResource ControlContentThemeFontSize}"
-                         TextChanged="ChunkTextBox_TextChanged"
+                         TextChanging="ChunkTextBox_TextChanging"
                          KeyDown="ChunkTextBox_KeyDown"
+                         Loaded="ChunkTextBox_Loaded"
                          GotFocus="ChunkTextBox_GotFocus"/>
             </DataTemplate>
         </ListView.ItemTemplate>

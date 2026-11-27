@@ -387,7 +387,14 @@ namespace Notepads.Utilities
         /// Resolves an encoding without decoding the complete file. This is used before creating
         /// a virtualized document, where only visible chunks should be loaded.
         /// </summary>
-        public static async Task<Encoding> GetEncodingForChunkedDocumentAsync(StorageFile file, Encoding requestedEncoding = null)
+        public static Task<Encoding> GetEncodingForChunkedDocumentAsync(StorageFile file, Encoding requestedEncoding = null)
+        {
+            // Charset detection is CPU work; awaiting file IO alone does not keep it
+            // off the dispatcher when reads complete synchronously.
+            return Task.Run(() => DetectChunkedDocumentEncodingAsync(file, requestedEncoding));
+        }
+
+        private static async Task<Encoding> DetectChunkedDocumentEncodingAsync(StorageFile file, Encoding requestedEncoding)
         {
             if (requestedEncoding != null) return requestedEncoding;
 
@@ -415,7 +422,7 @@ namespace Notepads.Utilities
                 var sampleLength = await stream.ReadAsync(sample, 0, sample.Length);
                 using (var sampleStream = new MemoryStream(sample, 0, sampleLength, writable: false))
                 {
-                    if (TryGuessEncoding(sampleStream, out var detectedEncoding) && ChunkedTextDocument.CanVirtualize(detectedEncoding))
+                    if (TryGuessEncoding(sampleStream, out var detectedEncoding))
                     {
                         return detectedEncoding;
                     }

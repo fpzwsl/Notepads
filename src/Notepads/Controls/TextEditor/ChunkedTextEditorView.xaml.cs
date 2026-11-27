@@ -9,12 +9,15 @@ namespace Notepads.Controls.TextEditor
     using Windows.UI.Xaml.Controls;
     using Windows.UI.Xaml.Input;
     using Windows.UI.Xaml.Media;
+    using Notepads.Services;
     using Notepads.Utilities;
 
     public sealed partial class ChunkedTextEditorView : UserControl, IDisposable
     {
         private ChunkedTextDocument _document;
         private TextBox _activeTextBox;
+        private int _generation;
+        private int _requestedFocusIndex = -1;
 
         public event EventHandler TextChanging;
         public event EventHandler SelectionChanged;
@@ -30,7 +33,10 @@ namespace Notepads.Controls.TextEditor
         public async Task InitializeAsync(ChunkedTextDocument document)
         {
             _document = document ?? throw new ArgumentNullException(nameof(document));
+            _generation++;
             _activeTextBox = null;
+            _requestedFocusIndex = -1;
+            ChunkList.ItemsSource = null;
             Items.Clear();
             for (var index = 0; index < document.ChunkCount; index++)
             {
@@ -39,21 +45,23 @@ namespace Notepads.Controls.TextEditor
 
             if (Items.Count > 0)
             {
-                Items[0].Text = await document.GetChunkAsync(0);
-                Items[0].IsLoaded = true;
+                Items[0].IsRealized = true;
+                await EnsureChunkLoadedAsync(0);
             }
+            ChunkList.ItemsSource = Items;
         }
 
         public async Task MoveToChunkAsync(int index)
         {
             if (index < 0 || index >= Items.Count) return;
-            await EnsureChunkLoadedAsync(index);
-            ChunkList.ScrollIntoView(Items[index]);
-            if (ChunkList.ContainerFromItem(Items[index]) is ListViewItem container)
-            {
-                var textBox = FindTextBox(container);
-                textBox?.Focus(FocusState.Programmatic);
-            }
+            var item = Items[index];
+            _requestedFocusIndex = index;
+            item.IsRealized = true;
+            try { await EnsureChunkLoadedAsync(index); }
+            catch (Exception) { return; } // The load error is displayed on the item.
+            if (index >= Items.Count || !ReferenceEquals(Items[index], item)) return;
+            ChunkList.ScrollIntoView(item);
+            TryFocusChunk(item);
         }
 
         public void TypeText(string text)
@@ -62,43 +70,114 @@ namespace Notepads.Controls.TextEditor
             if (_activeTextBox != null)
             {
                 var start = _activeTextBox.SelectionStart;
-                _activeTextBox.Text = _activeTextBox.Text.Insert(start, text);
+                _activeTextBox.SelectedText = text;
                 _activeTextBox.SelectionStart = start + text.Length;
             }
         }
 
         public void FocusEditor()
         {
-            _activeTextBox?.Focus(FocusState.Programmatic);
+            if (_activeTextBox != null) _activeTextBox.Focus(FocusState.Programmatic);
+            else _ = MoveToChunkAsync(0);
         }
 
         public void Dispose()
         {
+            _generation++;
             _document = null;
             _activeTextBox = null;
+            _requestedFocusIndex = -1;
             Items.Clear();
         }
 
         private async void ChunkList_ContainerContentChanging(ListViewBase sender, ContainerContentChangingEventArgs args)
         {
-            if (args.InRecycleQueue || !(args.Item is ChunkItem item) || item.IsLoaded) return;
-            await EnsureChunkLoadedAsync(item.Index);
+            if (!(args.Item is ChunkItem item)) return;
+            if (args.InRecycleQueue)
+            {
+                if (FindTextBox(args.ItemContainer) is TextBox textBox)
+                {
+                    item.EstimatedHeight = Math.Max(256, textBox.ActualHeight);
+                    if (ReferenceEquals(_activeTextBox, textBox)) _activeTextBox = null;
+                }
+                item.IsRealized = false;
+                item.LoadVersion++;
+                item.IsLoaded = false;
+                item.Text = string.Empty;
+                return;
+            }
+
+            item.IsRealized = true;
+            if (item.IsLoaded) return;
+            // Wait until the container has its new data context before supplying text.
+            if (args.Phase == 0)
+            {
+                args.RegisterUpdateCallback(ChunkList_ContainerContentChanging);
+                return;
+            }
+            try { await EnsureChunkLoadedAsync(item.Index); }
+            catch (Exception) { } // async event handlers must not terminate the app on IO errors.
         }
 
         private async Task EnsureChunkLoadedAsync(int index)
         {
+            if (index < 0 || index >= Items.Count) return;
             var item = Items[index];
             if (item.IsLoaded || _document == null) return;
-            item.Text = await _document.GetChunkAsync(index);
-            item.IsLoaded = true;
+            var generation = _generation;
+            while (!item.IsLoaded && item.IsRealized && generation == _generation)
+            {
+                var task = item.LoadTask ?? (item.LoadTask = LoadChunkAsync(_document, item, generation, item.LoadVersion));
+                try
+                {
+                    await task;
+                }
+                finally
+                {
+                    if (ReferenceEquals(item.LoadTask, task)) item.LoadTask = null;
+                }
+            }
         }
 
-        private async void ChunkTextBox_TextChanged(object sender, TextChangedEventArgs args)
+        private async Task LoadChunkAsync(ChunkedTextDocument document, ChunkItem item, int generation, int loadVersion)
         {
-            if (!(sender is TextBox textBox) || !(textBox.DataContext is ChunkItem item) || !item.IsLoaded || _document == null) return;
+            try
+            {
+                var text = await document.GetChunkAsync(item.Index);
+                if (generation != _generation || !item.IsRealized || loadVersion != item.LoadVersion) return;
+                item.LoadError = null;
+                item.Text = text;
+                item.IsLoaded = true;
+                TryFocusChunk(item);
+            }
+            catch (Exception ex)
+            {
+                if (generation != _generation) return;
+                item.LoadError = ex.Message;
+                LoggingService.LogError($"[{nameof(ChunkedTextEditorView)}] Failed to load chunk {item.Index}: {ex.Message}");
+                throw;
+            }
+        }
+
+        private async void ChunkTextBox_TextChanging(TextBox textBox, TextBoxTextChangingEventArgs args)
+        {
+            // TextChanging runs synchronously, before a fast scroll can recycle this
+            // control and replace its data context.
+            if (!ReferenceEquals(_activeTextBox, textBox) ||
+                !(textBox.DataContext is ChunkItem item) || !item.IsLoaded || _document == null) return;
             if (item.Text == textBox.Text) return;
             item.Text = textBox.Text;
-            await _document.ReplaceChunkAsync(item.Index, item.Text);
+            var document = _document;
+            var generation = _generation;
+            try
+            {
+                await document.ReplaceChunkAsync(item.Index, item.Text);
+            }
+            catch (ObjectDisposedException) when (generation != _generation)
+            {
+                return;
+            }
+            if (generation != _generation) return;
             TextChanging?.Invoke(this, EventArgs.Empty);
         }
 
@@ -124,7 +203,22 @@ namespace Notepads.Controls.TextEditor
         private void ChunkTextBox_GotFocus(object sender, RoutedEventArgs args)
         {
             _activeTextBox = sender as TextBox;
+            _requestedFocusIndex = -1;
             SelectionChanged?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void ChunkTextBox_Loaded(object sender, RoutedEventArgs args)
+        {
+            if (sender is TextBox textBox && textBox.DataContext is ChunkItem item) TryFocusChunk(item);
+        }
+
+        private void TryFocusChunk(ChunkItem item)
+        {
+            if (item.Index != _requestedFocusIndex || !item.IsLoaded) return;
+            if (ChunkList.ContainerFromItem(item) is ListViewItem container)
+            {
+                FindTextBox(container)?.Focus(FocusState.Programmatic);
+            }
         }
 
         private static TextBox FindTextBox(DependencyObject parent)
@@ -141,12 +235,52 @@ namespace Notepads.Controls.TextEditor
         public sealed class ChunkItem : INotifyPropertyChanged
         {
             private string _text = string.Empty;
+            private bool _isLoaded;
+            private double _estimatedHeight = 256;
+            private string _loadError;
 
             public ChunkItem(int index) { Index = index; }
 
             public int Index { get; }
 
-            public bool IsLoaded { get; set; }
+            public bool IsRealized { get; set; }
+
+            internal Task LoadTask { get; set; }
+
+            internal int LoadVersion { get; set; }
+
+            public string LoadError
+            {
+                get => _loadError;
+                set
+                {
+                    if (_loadError == value) return;
+                    _loadError = value;
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(LoadError)));
+                }
+            }
+
+            public bool IsLoaded
+            {
+                get => _isLoaded;
+                set
+                {
+                    if (_isLoaded == value) return;
+                    _isLoaded = value;
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsLoaded)));
+                }
+            }
+
+            public double EstimatedHeight
+            {
+                get => _estimatedHeight;
+                set
+                {
+                    if (_estimatedHeight == value) return;
+                    _estimatedHeight = value;
+                    PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(EstimatedHeight)));
+                }
+            }
 
             public string Text
             {
