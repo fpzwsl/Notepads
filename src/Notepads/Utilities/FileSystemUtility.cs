@@ -403,7 +403,7 @@ namespace Notepads.Utilities
             using (var inputStream = await file.OpenReadAsync())
             using (var stream = inputStream.AsStreamForRead())
             {
-                await stream.ReadAsync(bom, 0, bom.Length);
+                await ReadSampleAsync(stream, bom).ConfigureAwait(false);
                 stream.Position = 0;
 
                 if (bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF) return new UTF8Encoding(true);
@@ -419,7 +419,19 @@ namespace Notepads.Utilities
 
                 // Charset detection only needs a bounded sample and must not scan a multi-GB file.
                 var sample = new byte[256 * 1024];
-                var sampleLength = await stream.ReadAsync(sample, 0, sample.Length);
+                var sampleLength = await ReadSampleAsync(stream, sample).ConfigureAwait(false);
+                var utf8 = new UTF8Encoding(false, true);
+                if (Array.IndexOf(sample, (byte)0, 0, sampleLength) < 0)
+                {
+                    try
+                    {
+                        // The sample can end inside a multibyte character.
+                        utf8.GetDecoder().GetCharCount(sample, 0, sampleLength, flush: sampleLength == stream.Length);
+                        return utf8;
+                    }
+                    catch (DecoderFallbackException) { }
+                }
+
                 using (var sampleStream = new MemoryStream(sample, 0, sampleLength, writable: false))
                 {
                     if (TryGuessEncoding(sampleStream, out var detectedEncoding))
@@ -430,6 +442,18 @@ namespace Notepads.Utilities
             }
 
             return new UTF8Encoding(false, true);
+        }
+
+        private static async Task<int> ReadSampleAsync(Stream stream, byte[] buffer)
+        {
+            var total = 0;
+            while (total < buffer.Length)
+            {
+                var read = await stream.ReadAsync(buffer, total, buffer.Length - total).ConfigureAwait(false);
+                if (read == 0) break;
+                total += read;
+            }
+            return total;
         }
 
         private static Encoding GetFallBackEncoding()

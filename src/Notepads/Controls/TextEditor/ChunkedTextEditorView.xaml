@@ -2,45 +2,107 @@
     x:Class="Notepads.Controls.TextEditor.ChunkedTextEditorView"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Background="Transparent">
+    Background="Transparent"
+    SizeChanged="EditorView_SizeChanged">
+    <UserControl.Resources>
+        <Style x:Key="ChunkEditorStyle" TargetType="RichEditBox" BasedOn="{StaticResource TextEditorCore}">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RichEditBox">
+                        <ScrollViewer x:Name="ContentElement"
+                                      AutomationProperties.AccessibilityView="Raw"
+                                      Background="{TemplateBinding Background}"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      VerticalScrollBarVisibility="Disabled"
+                                      HorizontalScrollMode="Disabled"
+                                      VerticalScrollMode="Disabled"
+                                      IsTabStop="False"
+                                      Padding="{TemplateBinding Padding}"
+                                      ZoomMode="Disabled"/>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+
     <ListView x:Name="ChunkList"
               IsItemClickEnabled="False"
+              IsTabStop="False"
+              Padding="0,6,0,6"
               SelectionMode="None"
-              ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-              ScrollViewer.HorizontalScrollMode="Disabled"
-              ShowsScrollingPlaceholders="True"
+              ScrollViewer.HorizontalScrollBarVisibility="Auto"
+              ScrollViewer.HorizontalScrollMode="Enabled"
+              ScrollViewer.VerticalScrollBarVisibility="Auto"
+              ScrollViewer.IsDeferredScrollingEnabled="True"
+              ShowsScrollingPlaceholders="False"
               ContainerContentChanging="ChunkList_ContainerContentChanging">
+        <ListView.Template>
+            <ControlTemplate TargetType="ListView">
+                <ScrollViewer x:Name="ScrollViewer"
+                              AutomationProperties.AccessibilityView="Raw"
+                              BringIntoViewOnFocusChange="False"
+                              HorizontalScrollBarVisibility="{TemplateBinding ScrollViewer.HorizontalScrollBarVisibility}"
+                              HorizontalScrollMode="{TemplateBinding ScrollViewer.HorizontalScrollMode}"
+                              VerticalScrollBarVisibility="{TemplateBinding ScrollViewer.VerticalScrollBarVisibility}"
+                              IsDeferredScrollingEnabled="{TemplateBinding ScrollViewer.IsDeferredScrollingEnabled}"
+                              IsTabStop="False"
+                              Loaded="EditorScrollViewer_Loaded"
+                              ViewChanged="EditorScrollViewer_ViewChanged"
+                              ZoomMode="Disabled">
+                    <ItemsPresenter Padding="{TemplateBinding Padding}"/>
+                </ScrollViewer>
+            </ControlTemplate>
+        </ListView.Template>
         <ListView.ItemsPanel>
             <ItemsPanelTemplate>
-                <ItemsStackPanel CacheLength="0.5"/>
+                <ItemsStackPanel CacheLength="0.25"/>
             </ItemsPanelTemplate>
         </ListView.ItemsPanel>
         <ListView.ItemContainerStyle>
             <Style TargetType="ListViewItem">
-                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                <Setter Property="IsTabStop" Value="False"/>
+                <Setter Property="Margin" Value="0"/>
+                <Setter Property="MinHeight" Value="0"/>
                 <Setter Property="Padding" Value="0"/>
+                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ListViewItem">
+                            <ContentPresenter Content="{TemplateBinding Content}"
+                                              ContentTemplate="{TemplateBinding ContentTemplate}"
+                                              HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"/>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
             </Style>
         </ListView.ItemContainerStyle>
         <ListView.ItemTemplate>
             <DataTemplate>
-                <TextBox Text="{Binding Text, Mode=OneWay}"
-                         Header="{Binding LoadError}"
-                         MinHeight="{Binding EstimatedHeight}"
-                         IsEnabled="{Binding IsLoaded}"
-                         AcceptsReturn="True"
-                         IsSpellCheckEnabled="False"
-                         IsTextPredictionEnabled="False"
-                         TextWrapping="NoWrap"
-                         ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                         ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                         BorderThickness="0"
-                         Padding="6,6,10,6"
-                         FontFamily="{ThemeResource ContentControlThemeFontFamily}"
-                         FontSize="{ThemeResource ControlContentThemeFontSize}"
-                         TextChanging="ChunkTextBox_TextChanging"
-                         KeyDown="ChunkTextBox_KeyDown"
-                         Loaded="ChunkTextBox_Loaded"
-                         GotFocus="ChunkTextBox_GotFocus"/>
+                <Grid MinHeight="{Binding PlaceholderHeight}">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Canvas Grid.ColumnSpan="2" IsHitTestVisible="False">
+                        <Border x:Name="CurrentLine"
+                                Background="{ThemeResource SystemControlBackgroundListLowBrush}"
+                                Opacity="0.65"
+                                Visibility="Collapsed"/>
+                    </Canvas>
+                    <Canvas x:Name="LineNumbers" IsHitTestVisible="False"/>
+                    <RichEditBox x:Name="ChunkEditor"
+                                 Grid.Column="1"
+                                 Style="{StaticResource ChunkEditorStyle}"
+                                 Padding="6,0,10,0"
+                                 IsSpellCheckEnabled="False"
+                                 IsTextPredictionEnabled="False"
+                                 TextChanging="ChunkEditor_TextChanging"
+                                 SelectionChanged="ChunkEditor_SelectionChanged"
+                                 PreviewKeyDown="ChunkEditor_KeyDown"
+                                 GotFocus="ChunkEditor_GotFocus"
+                                 SizeChanged="ChunkEditor_SizeChanged"
+                                 Loaded="ChunkEditor_Loaded"/>
+                </Grid>
             </DataTemplate>
         </ListView.ItemTemplate>
     </ListView>

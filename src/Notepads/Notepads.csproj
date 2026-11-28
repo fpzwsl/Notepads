@@ -259,6 +259,7 @@
     <Compile Include="Settings\SettingsKey.cs" />
     <Compile Include="Utilities\FileSystemUtility.cs" />
     <Compile Include="Utilities\ChunkedTextDocument.cs" />
+    <Compile Include="Utilities\ChunkedTextDocument.Search.cs" />
     <Compile Include="Utilities\FontUtility.cs" />
     <Compile Include="Utilities\EncodingUtility.cs" />
     <Compile Include="Brushes\HostBackdropAcrylicBrush.cs" />

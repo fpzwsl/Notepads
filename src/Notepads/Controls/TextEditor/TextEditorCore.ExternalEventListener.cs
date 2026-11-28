@@ -5,6 +5,7 @@
 
 namespace Notepads.Controls.TextEditor
 {
+    using System;
     using Windows.UI;
     using Windows.UI.Text;
     using Windows.UI.Xaml;
@@ -14,6 +15,8 @@ namespace Notepads.Controls.TextEditor
 
     public partial class TextEditorCore
     {
+        internal event EventHandler RenderingSettingsChanged;
+
         internal void HookExternalEvents()
         {
             AppSettingsService.OnFontFamilyChanged += EditorSettingsService_OnFontFamilyChanged;
@@ -48,6 +51,7 @@ namespace Notepads.Controls.TextEditor
             {
                 FontFamily = new FontFamily(fontFamily);
                 SetDefaultTabStopAndLineSpacing(FontFamily, FontSize);
+                RenderingSettingsChanged?.Invoke(this, EventArgs.Empty);
             });
         }
 
@@ -64,6 +68,7 @@ namespace Notepads.Controls.TextEditor
             await Dispatcher.CallOnUIThreadAsync(() =>
             {
                 FontStyle = fontStyle;
+                RenderingSettingsChanged?.Invoke(this, EventArgs.Empty);
             });
         }
 
@@ -72,6 +77,7 @@ namespace Notepads.Controls.TextEditor
             await Dispatcher.CallOnUIThreadAsync(() =>
             {
                 FontWeight = fontWeight;
+                RenderingSettingsChanged?.Invoke(this, EventArgs.Empty);
             });
         }
 
@@ -96,6 +102,7 @@ namespace Notepads.Controls.TextEditor
             await Dispatcher.CallOnUIThreadAsync(() =>
             {
                 DisplayLineNumbers = displayLineNumbers;
+                RenderingSettingsChanged?.Invoke(this, EventArgs.Empty);
             });
         }
 
@@ -104,6 +111,7 @@ namespace Notepads.Controls.TextEditor
             await Dispatcher.CallOnUIThreadAsync(() =>
             {
                 DisplayLineHighlighter = displayLineHighlighter;
+                RenderingSettingsChanged?.Invoke(this, EventArgs.Empty);
             });
         }
 
@@ -113,6 +121,7 @@ namespace Notepads.Controls.TextEditor
             {
                 SelectionHighlightColor = new SolidColorBrush(color);
                 SelectionHighlightColorWhenNotFocused = new SolidColorBrush(color);
+                RenderingSettingsChanged?.Invoke(this, EventArgs.Empty);
             });
         }
     }

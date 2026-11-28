@@ -17,12 +17,12 @@ namespace Notepads.Utilities
     /// Provides bounded-memory access to a text file split at encoding-safe byte offsets.
     /// It is intended to back a virtualized editor viewport; only requested chunks are decoded.
     /// </summary>
-    public sealed class ChunkedTextDocument : IDisposable
+    public sealed partial class ChunkedTextDocument : IDisposable
     {
         // Native text controls lay out the entire string, even in a virtualized list.
         // Bound both bytes and lines so a single item cannot stall the UI thread.
         public const int DefaultChunkSize = 16 * 1024;
-        private const int MaximumLinesPerChunk = 128;
+        private const int MaximumLinesPerChunk = 64;
         private const int DefaultCacheCapacity = 8;
         private const int ReadBufferSize = 128 * 1024;
 
@@ -35,6 +35,8 @@ namespace Notepads.Utilities
         private readonly LinkedList<CachedChunk> _leastRecentlyUsed = new LinkedList<CachedChunk>();
         private readonly Dictionary<int, string> _modifiedChunks = new Dictionary<int, string>();
         private readonly SemaphoreSlim _cacheLock = new SemaphoreSlim(1, 1);
+        private readonly SemaphoreSlim _readLock = new SemaphoreSlim(1, 1);
+        private long _editVersion;
 
         private volatile bool _disposed;
 
@@ -58,7 +60,14 @@ namespace Notepads.Utilities
 
         public int ChunkCount => _chunks.Count;
 
-        public ulong FileSize { get; private set; }
+        public ulong FileSize
+        {
+            get
+            {
+                var last = _chunks[_chunks.Count - 1];
+                return (ulong)(last.Offset + last.Length);
+            }
+        }
 
         public bool HasUnsavedChanges => _modifiedChunks.Count != 0;
 
@@ -67,7 +76,7 @@ namespace Notepads.Utilities
             ThrowIfDisposed();
             ValidateChunkIndex(index);
             var chunk = _chunks[index];
-            return new ChunkInfo(index, chunk.Offset, chunk.Length);
+            return new ChunkInfo(index, chunk.Offset, chunk.Length, chunk.LineBreaks);
         }
 
         public static bool CanVirtualize(Encoding encoding)
@@ -95,57 +104,82 @@ namespace Notepads.Utilities
             if (chunkSize <= 0) throw new ArgumentOutOfRangeException(nameof(chunkSize));
             if (cacheCapacity <= 0) throw new ArgumentOutOfRangeException(nameof(cacheCapacity));
 
-            var properties = await sourceFile.GetBasicPropertiesAsync();
-            var chunks = await Task.Run(() => BuildChunkIndexAsync(sourceFile, encoding, chunkSize)).ConfigureAwait(false);
-            var hasByteOrderMark = await HasByteOrderMarkAsync(sourceFile, encoding).ConfigureAwait(false);
-
-            return new ChunkedTextDocument(sourceFile, encoding, chunks, cacheCapacity, hasByteOrderMark)
-            {
-                FileSize = properties.Size
-            };
+            var (chunks, hasByteOrderMark) = await Task.Run(() => BuildChunkIndexAsync(sourceFile, encoding, chunkSize)).ConfigureAwait(false);
+            return new ChunkedTextDocument(sourceFile, encoding, chunks, cacheCapacity, hasByteOrderMark);
         }
 
-        public async Task<string> GetChunkAsync(int index)
+        public async Task<string> GetChunkAsync(int index, CancellationToken cancellationToken = default)
         {
             ThrowIfDisposed();
             ValidateChunkIndex(index);
+            var content = await TryGetCachedChunkAsync(index, cancellationToken).ConfigureAwait(false);
+            if (content != null) return content;
 
-            await _cacheLock.WaitAsync();
+            await _readLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                ThrowIfDisposed();
-                if (_modifiedChunks.TryGetValue(index, out var modified)) return modified;
-                if (_cache.TryGetValue(index, out var cached))
+                content = await TryGetCachedChunkAsync(index, cancellationToken).ConfigureAwait(false);
+                if (content != null) return content;
+
+                // A viewport usually realizes adjacent items together. Decode them with
+                // one file handle so the other item requests can use the cache.
+                var count = Math.Min(Math.Min(3, _cacheCapacity), ChunkCount - index);
+                var batch = new string[count];
+                var largestChunk = 0;
+                for (var offset = 0; offset < count; offset++)
+                    largestChunk = Math.Max(largestChunk, _chunks[index + offset].Length);
+                var buffer = new byte[largestChunk];
+                using (var stream = await _sourceFile.OpenStreamForReadAsync().ConfigureAwait(false))
                 {
-                    _leastRecentlyUsed.Remove(cached);
-                    _leastRecentlyUsed.AddFirst(cached);
-                    return cached.Value.Content;
+                    for (var offset = 0; offset < count; offset++)
+                    {
+                        if (offset > 0)
+                        {
+                            if (cancellationToken.IsCancellationRequested) break;
+                            if (await TryGetCachedChunkAsync(index + offset, cancellationToken).ConfigureAwait(false) != null) continue;
+                        }
+                        batch[offset] = await ReadChunkAsync(stream, index + offset, buffer, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+
+                await _cacheLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    ThrowIfDisposed();
+                    for (var offset = count - 1; offset >= 0; offset--)
+                    {
+                        if (batch[offset] != null && !_cache.ContainsKey(index + offset))
+                            _cache[index + offset] = _leastRecentlyUsed.AddFirst(new CachedChunk(index + offset, batch[offset]));
+                    }
+                    while (_cache.Count > _cacheCapacity)
+                    {
+                        _cache.Remove(_leastRecentlyUsed.Last.Value.Index);
+                        _leastRecentlyUsed.RemoveLast();
+                    }
+                    return _modifiedChunks.TryGetValue(index, out var modified) ? modified : batch[0];
+                }
+                finally
+                {
+                    _cacheLock.Release();
                 }
             }
             finally
             {
-                _cacheLock.Release();
+                _readLock.Release();
             }
+        }
 
-            var content = await ReadChunkAsync(_chunks[index], index == 0).ConfigureAwait(false);
-
-            await _cacheLock.WaitAsync();
+        private async Task<string> TryGetCachedChunkAsync(int index, CancellationToken cancellationToken)
+        {
+            await _cacheLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 ThrowIfDisposed();
                 if (_modifiedChunks.TryGetValue(index, out var modified)) return modified;
-                if (_cache.TryGetValue(index, out var cached)) return cached.Value.Content;
-
-                var node = _leastRecentlyUsed.AddFirst(new CachedChunk(index, content));
-                _cache[index] = node;
-                if (_cache.Count > _cacheCapacity)
-                {
-                    var leastRecent = _leastRecentlyUsed.Last;
-                    _cache.Remove(leastRecent.Value.Index);
-                    _leastRecentlyUsed.RemoveLast();
-                }
-
-                return content;
+                if (!_cache.TryGetValue(index, out var cached)) return null;
+                _leastRecentlyUsed.Remove(cached);
+                _leastRecentlyUsed.AddFirst(cached);
+                return cached.Value.Content;
             }
             finally
             {
@@ -162,17 +196,27 @@ namespace Notepads.Utilities
             ValidateChunkIndex(index);
             if (content == null) throw new ArgumentNullException(nameof(content));
 
-            await _cacheLock.WaitAsync();
+            await _cacheLock.WaitAsync().ConfigureAwait(false);
             try
             {
                 ThrowIfDisposed();
                 _modifiedChunks[index] = content;
-                if (_cache.TryGetValue(index, out var cached))
-                {
-                    cached.Value.Content = content;
-                    _leastRecentlyUsed.Remove(cached);
-                    _leastRecentlyUsed.AddFirst(cached);
-                }
+                _editVersion++;
+            }
+            finally
+            {
+                _cacheLock.Release();
+            }
+        }
+
+        internal async Task RevertChangesAsync()
+        {
+            await _cacheLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                ThrowIfDisposed();
+                _modifiedChunks.Clear();
+                _editVersion++;
             }
             finally
             {
@@ -194,7 +238,7 @@ namespace Notepads.Utilities
             }
 
             Dictionary<int, string> modifiedChunks;
-            await _cacheLock.WaitAsync();
+            await _cacheLock.WaitAsync().ConfigureAwait(false);
             try
             {
                 ThrowIfDisposed();
@@ -209,6 +253,7 @@ namespace Notepads.Utilities
             using (var destination = await destinationFile.OpenStreamForWriteAsync().ConfigureAwait(false))
             {
                 destination.SetLength(0);
+                var buffer = new byte[ReadBufferSize];
                 for (var index = 0; index < _chunks.Count; index++)
                 {
                     if (modifiedChunks.TryGetValue(index, out var content))
@@ -216,7 +261,7 @@ namespace Notepads.Utilities
                         if (index == 0 && _hasByteOrderMark)
                         {
                             var preamble = _encoding.GetPreamble();
-                        await destination.WriteAsync(preamble, 0, preamble.Length).ConfigureAwait(false);
+                            await destination.WriteAsync(preamble, 0, preamble.Length).ConfigureAwait(false);
                         }
 
                         var encoded = _encoding.GetBytes(content);
@@ -224,7 +269,7 @@ namespace Notepads.Utilities
                     }
                     else
                     {
-                        await CopyChunkAsync(source, destination, _chunks[index]).ConfigureAwait(false);
+                        await CopyChunkAsync(source, destination, _chunks[index], buffer).ConfigureAwait(false);
                     }
                 }
 
@@ -251,163 +296,119 @@ namespace Notepads.Utilities
             }
         }
 
-        private async Task<string> ReadChunkAsync(Chunk chunk, bool detectByteOrderMark)
+        private async Task<string> ReadChunkAsync(Stream stream, int index, byte[] buffer, CancellationToken cancellationToken)
         {
-            var bytes = new byte[chunk.Length];
-            using (var stream = await _sourceFile.OpenStreamForReadAsync().ConfigureAwait(false))
-            {
-                stream.Position = chunk.Offset;
-                await ReadExactlyAsync(stream, bytes, bytes.Length).ConfigureAwait(false);
-            }
-
-            var byteOffset = detectByteOrderMark && _hasByteOrderMark ? _encoding.GetPreamble().Length : 0;
-            return _encoding.GetString(bytes, byteOffset, bytes.Length - byteOffset);
+            var chunk = _chunks[index];
+            if (buffer.Length < chunk.Length) buffer = new byte[chunk.Length];
+            if (stream.Position != chunk.Offset) stream.Position = chunk.Offset;
+            await ReadExactlyAsync(stream, buffer, chunk.Length, cancellationToken).ConfigureAwait(false);
+            var byteOffset = index == 0 && _hasByteOrderMark ? _encoding.GetPreamble().Length : 0;
+            return _encoding.GetString(buffer, byteOffset, chunk.Length - byteOffset);
         }
 
-        private static async Task<IReadOnlyList<Chunk>> BuildChunkIndexAsync(StorageFile file, Encoding encoding, int chunkSize)
+        private static async Task<(IReadOnlyList<Chunk> Chunks, bool HasByteOrderMark)> BuildChunkIndexAsync(
+            StorageFile file, Encoding encoding, int chunkSize)
         {
             var chunks = new List<Chunk>();
-            var lineFeed = encoding.GetBytes("\n");
+            var codePage = encoding.CodePage;
+            var unitSize = codePage == 1200 || codePage == 1201 ? 2 : codePage == 12000 || codePage == 12001 ? 4 : 1;
+            var littleEndian = codePage == 1200 || codePage == 12000;
+            var utf8 = encoding is UTF8Encoding;
+            var lineFeed = unitSize == 1 ? encoding.GetBytes("\n")[0] : (uint)'\n';
+            var carriageReturn = unitSize == 1 ? encoding.GetBytes("\r")[0] : (uint)'\r';
+            var preamble = encoding.GetPreamble();
+            var hasByteOrderMark = preamble.Length > 0;
             var buffer = new byte[ReadBufferSize];
             var currentOffset = 0L;
             var position = 0L;
-            var lineFeedMatchLength = 0;
             var lineCount = 0;
             var lastLineEnd = 0L;
+            var pendingCarriageReturn = false;
             uint previousBytes = 0;
+
+            void EndChunk(long end)
+            {
+                chunks.Add(new Chunk(currentOffset, checked((int)(end - currentOffset)), lineCount));
+                currentOffset = end;
+                lineCount = 0;
+            }
+
+            void EndLine(long end)
+            {
+                lastLineEnd = end;
+                if (++lineCount == MaximumLinesPerChunk) EndChunk(end);
+            }
 
             using (var stream = await file.OpenStreamForReadAsync().ConfigureAwait(false))
             {
                 int bytesRead;
                 while ((bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
                 {
+                    var nextCr = -1;
+                    var nextLf = -1;
                     for (var offset = 0; offset < bytesRead; offset++, position++)
                     {
+                        if (position < preamble.Length && hasByteOrderMark)
+                            hasByteOrderMark = preamble[(int)position] == buffer[offset];
+
+                        if (unitSize == 1 && !pendingCarriageReturn && position >= preamble.Length && position - currentOffset < chunkSize)
+                        {
+                            if (nextCr < offset) nextCr = FindByte(buffer, (byte)carriageReturn, offset, bytesRead);
+                            if (nextLf < offset) nextLf = FindByte(buffer, (byte)lineFeed, offset, bytesRead);
+                            var skip = (int)Math.Min(Math.Min(nextCr, nextLf) - offset, currentOffset + chunkSize - position);
+                            if (skip > 0)
+                            {
+                                offset += skip;
+                                position += skip;
+                                previousBytes = buffer[offset - 1];
+                                if (offset == bytesRead) break;
+                            }
+                        }
+
                         var value = buffer[offset];
                         if (position - currentOffset >= chunkSize)
                         {
-                            // Prefer whole lines. For a very long line, split only between
-                            // characters, preserving UTF-16 surrogate pairs and CRLF.
                             var boundary = lastLineEnd > currentOffset ? lastLineEnd :
-                                lineFeedMatchLength == 0 && IsChunkBoundary(value, position, encoding, previousBytes)
+                                position % unitSize == 0 && !pendingCarriageReturn &&
+                                (!utf8 || (value & 0xC0) != 0x80) &&
+                                (unitSize != 2 || (ReadCodeUnit(previousBytes, unitSize, littleEndian) & 0xFC00) != 0xD800)
                                     ? position : currentOffset;
-                            if (boundary > currentOffset)
-                            {
-                                chunks.Add(new Chunk(currentOffset, checked((int)(boundary - currentOffset))));
-                                currentOffset = boundary;
-                                lineCount = 0;
-                            }
+                            if (boundary > currentOffset && boundary >= preamble.Length) EndChunk(boundary);
                         }
 
-                        lineFeedMatchLength = value == lineFeed[lineFeedMatchLength]
-                            ? lineFeedMatchLength + 1
-                            : value == lineFeed[0] ? 1 : 0;
-
-                        if (lineFeedMatchLength == lineFeed.Length)
-                        {
-                            if (IsCharacterBoundary(position + 1 - lineFeed.Length, encoding))
-                            {
-                                lastLineEnd = position + 1;
-                                if (++lineCount >= MaximumLinesPerChunk)
-                                {
-                                    chunks.Add(new Chunk(currentOffset, checked((int)(lastLineEnd - currentOffset))));
-                                    currentOffset = lastLineEnd;
-                                    lineCount = 0;
-                                }
-                            }
-
-                            lineFeedMatchLength = 0;
-                        }
                         previousBytes = (previousBytes << 8) | value;
+                        if ((position + 1) % unitSize != 0) continue;
+                        var character = ReadCodeUnit(previousBytes, unitSize, littleEndian);
+                        if (character == lineFeed) EndLine(position + 1);
+                        else if (pendingCarriageReturn) EndLine(position + 1 - unitSize);
+                        pendingCarriageReturn = character == carriageReturn;
                     }
                 }
             }
 
-            if (position > currentOffset)
-            {
-                chunks.Add(new Chunk(currentOffset, checked((int)(position - currentOffset))));
-            }
-            else if (chunks.Count == 0)
-            {
-                chunks.Add(new Chunk(0, 0));
-            }
-
-            return chunks;
+            if (pendingCarriageReturn) EndLine(position - position % unitSize);
+            if (position > currentOffset || chunks.Count == 0) EndChunk(position);
+            return (chunks, hasByteOrderMark && position >= preamble.Length);
         }
 
-        private static bool IsChunkBoundary(byte value, long position, Encoding encoding, uint previousBytes)
+        private static int FindByte(byte[] buffer, byte value, int offset, int length)
         {
-            if (!IsCharacterBoundary(position, encoding)) return false;
-
-            var previousCharacter = previousBytes & 0xFF;
-            if (encoding.CodePage == Encoding.Unicode.CodePage)
-            {
-                previousCharacter = ((previousBytes & 0xFF) << 8) | ((previousBytes >> 8) & 0xFF);
-            }
-            else if (encoding.CodePage == Encoding.BigEndianUnicode.CodePage)
-            {
-                previousCharacter = previousBytes & 0xFFFF;
-            }
-            else if (encoding.CodePage == Encoding.UTF32.CodePage)
-            {
-                previousCharacter = (previousBytes >> 24) | ((previousBytes >> 8) & 0xFF00) |
-                                    ((previousBytes << 8) & 0xFF0000) | (previousBytes << 24);
-            }
-            else if (encoding.CodePage == 12001)
-            {
-                previousCharacter = previousBytes;
-            }
-
-            if (previousCharacter == '\r' || (previousCharacter >= 0xD800 && previousCharacter <= 0xDBFF)) return false;
-
-            if (encoding is UTF8Encoding)
-            {
-                return (value & 0xC0) != 0x80;
-            }
-
-            return IsCharacterBoundary(position, encoding);
+            var index = Array.IndexOf(buffer, value, offset, length - offset);
+            return index < 0 ? length : index;
         }
 
-        private static bool IsCharacterBoundary(long position, Encoding encoding)
+        private static uint ReadCodeUnit(uint bytes, int unitSize, bool littleEndian)
         {
-
-            if (encoding.CodePage == Encoding.Unicode.CodePage || encoding.CodePage == Encoding.BigEndianUnicode.CodePage)
-            {
-                return position % 2 == 0;
-            }
-
-            if (encoding.CodePage == Encoding.UTF32.CodePage || encoding.CodePage == 12001)
-            {
-                return position % 4 == 0;
-            }
-
-            return true;
+            if (unitSize == 1) return bytes & 0xFF;
+            if (unitSize == 2) return littleEndian ? ((bytes & 0xFF) << 8) | ((bytes >> 8) & 0xFF) : bytes & 0xFFFF;
+            return littleEndian
+                ? (bytes >> 24) | ((bytes >> 8) & 0xFF00) | ((bytes << 8) & 0xFF0000) | (bytes << 24)
+                : bytes;
         }
 
-        private static async Task<bool> HasByteOrderMarkAsync(StorageFile file, Encoding encoding)
+        private static async Task CopyChunkAsync(Stream source, Stream destination, Chunk chunk, byte[] buffer)
         {
-            var preamble = encoding.GetPreamble();
-            if (preamble.Length == 0) return false;
-
-            var header = new byte[preamble.Length];
-            using (var stream = await file.OpenStreamForReadAsync().ConfigureAwait(false))
-            {
-                var bytesRead = await stream.ReadAsync(header, 0, header.Length).ConfigureAwait(false);
-                if (bytesRead != header.Length) return false;
-            }
-
-            for (var index = 0; index < preamble.Length; index++)
-            {
-                if (header[index] != preamble[index]) return false;
-            }
-
-            return true;
-        }
-
-        private static async Task CopyChunkAsync(Stream source, Stream destination, Chunk chunk)
-        {
-            source.Position = chunk.Offset;
-            var buffer = new byte[Math.Min(ReadBufferSize, chunk.Length)];
+            if (source.Position != chunk.Offset) source.Position = chunk.Offset;
             var remaining = chunk.Length;
             while (remaining > 0)
             {
@@ -418,12 +419,12 @@ namespace Notepads.Utilities
             }
         }
 
-        private static async Task ReadExactlyAsync(Stream stream, byte[] buffer, int count)
+        private static async Task ReadExactlyAsync(Stream stream, byte[] buffer, int count, CancellationToken cancellationToken)
         {
             var offset = 0;
             while (offset < count)
             {
-                var read = await stream.ReadAsync(buffer, offset, count - offset).ConfigureAwait(false);
+                var read = await stream.ReadAsync(buffer, offset, count - offset, cancellationToken).ConfigureAwait(false);
                 if (read == 0) throw new EndOfStreamException("The source file changed while it was being read.");
                 offset += read;
             }
@@ -441,11 +442,12 @@ namespace Notepads.Utilities
 
         public struct ChunkInfo
         {
-            public ChunkInfo(int index, long offset, int length)
+            public ChunkInfo(int index, long offset, int length, int lineBreaks)
             {
                 Index = index;
                 Offset = offset;
                 Length = length;
+                LineBreaks = lineBreaks;
             }
 
             public int Index { get; }
@@ -453,19 +455,24 @@ namespace Notepads.Utilities
             public long Offset { get; }
 
             public int Length { get; }
+
+            public int LineBreaks { get; }
         }
 
         private struct Chunk
         {
-            public Chunk(long offset, int length)
+            public Chunk(long offset, int length, int lineBreaks)
             {
                 Offset = offset;
                 Length = length;
+                LineBreaks = lineBreaks;
             }
 
             public long Offset { get; }
 
             public int Length { get; }
+
+            public int LineBreaks { get; }
         }
 
         private sealed class CachedChunk
@@ -478,7 +485,7 @@ namespace Notepads.Utilities
 
             public int Index { get; }
 
-            public string Content { get; set; }
+            public string Content { get; }
         }
     }
 }

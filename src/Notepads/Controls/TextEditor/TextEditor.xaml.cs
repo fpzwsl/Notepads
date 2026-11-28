@@ -164,6 +164,7 @@
         private SearchContext _lastSearchContext = new SearchContext(string.Empty);
 
         private ChunkedTextDocument _chunkedDocument;
+        private readonly SemaphoreSlim _chunkedFileOperation = new SemaphoreSlim(1, 1);
 
         public bool IsChunkedDocument => _chunkedDocument != null;
 
@@ -183,13 +184,21 @@
         public bool DisplayLineNumbers
         {
             get => TextEditorCore.DisplayLineNumbers;
-            set => TextEditorCore.DisplayLineNumbers = value;
+            set
+            {
+                TextEditorCore.DisplayLineNumbers = value;
+                ChunkedTextEditorView.SetLineNumbers(value);
+            }
         }
 
         public bool DisplayLineHighlighter
         {
             get => TextEditorCore.DisplayLineHighlighter;
-            set => TextEditorCore.DisplayLineHighlighter = value;
+            set
+            {
+                TextEditorCore.DisplayLineHighlighter = value;
+                ChunkedTextEditorView.SetLineHighlighter(value);
+            }
         }
 
         public TextEditor()
@@ -213,9 +222,12 @@
             base.KeyDown += TextEditor_KeyDown;
 
             TextEditorCore.FontZoomFactorChanged += TextEditorCore_OnFontZoomFactorChanged;
+            TextEditorCore.FontSizeChanged += TextEditorCore_OnFontSizeChanged;
+            TextEditorCore.RenderingSettingsChanged += TextEditorCore_OnRenderingSettingsChanged;
+            TextEditorCore.TextWrappingChanged += TextEditorCore_OnTextWrappingChanged;
             ChunkedTextEditorView.TextChanging += ChunkedTextEditorView_OnTextChanging;
             ChunkedTextEditorView.SelectionChanged += ChunkedTextEditorView_OnSelectionChanged;
-            ChunkedTextEditorView.KeyDown += TextEditorCore_OnKeyDown;
+            ChunkedTextEditorView.PreviewKeyDown += TextEditorCore_OnKeyDown;
         }
 
         private void TextEditor_KeyDown(object sender, KeyRoutedEventArgs e)
@@ -248,11 +260,15 @@
             base.KeyDown -= TextEditor_KeyDown;
 
             TextEditorCore.FontZoomFactorChanged -= TextEditorCore_OnFontZoomFactorChanged;
+            TextEditorCore.FontSizeChanged -= TextEditorCore_OnFontSizeChanged;
+            TextEditorCore.RenderingSettingsChanged -= TextEditorCore_OnRenderingSettingsChanged;
             ChunkedTextEditorView.TextChanging -= ChunkedTextEditorView_OnTextChanging;
             ChunkedTextEditorView.SelectionChanged -= ChunkedTextEditorView_OnSelectionChanged;
-            ChunkedTextEditorView.KeyDown -= TextEditorCore_OnKeyDown;
+            ChunkedTextEditorView.PreviewKeyDown -= TextEditorCore_OnKeyDown;
+            TextEditorCore.TextWrappingChanged -= TextEditorCore_OnTextWrappingChanged;
             ChunkedTextEditorView.Dispose();
             _chunkedDocument?.Dispose();
+            _chunkedDocument = null;
 
             _contentPreviewExtension?.Dispose();
 
@@ -474,10 +490,16 @@
                 new KeyboardCommand<KeyRoutedEventArgs>(true, false, false, VirtualKey.G, (args) => ShowGoToControl()),
                 new KeyboardCommand<KeyRoutedEventArgs>(false, true, false, VirtualKey.P, (args) => { if (FileTypeUtility.IsPreviewSupported(FileType)) ShowHideContentPreview(); }),
                 new KeyboardCommand<KeyRoutedEventArgs>(false, true, false, VirtualKey.D, (args) => ShowHideSideBySideDiffViewer()),
-                new KeyboardCommand<KeyRoutedEventArgs>(VirtualKey.F3, (args) =>
-                    InitiateFindAndReplace(new FindAndReplaceEventArgs (_lastSearchContext, string.Empty, FindAndReplaceMode.FindOnly, SearchDirection.Next), out _)),
-                new KeyboardCommand<KeyRoutedEventArgs>(false, false, true, VirtualKey.F3, (args) =>
-                    InitiateFindAndReplace(new FindAndReplaceEventArgs (_lastSearchContext, string.Empty, FindAndReplaceMode.FindOnly, SearchDirection.Previous), out _)),
+                new KeyboardCommand<KeyRoutedEventArgs>(VirtualKey.F3, async (args) =>
+                {
+                    await InitiateFindAndReplaceAsync(new FindAndReplaceEventArgs(_lastSearchContext, string.Empty,
+                        FindAndReplaceMode.FindOnly, SearchDirection.Next), true);
+                }),
+                new KeyboardCommand<KeyRoutedEventArgs>(false, false, true, VirtualKey.F3, async (args) =>
+                {
+                    await InitiateFindAndReplaceAsync(new FindAndReplaceEventArgs(_lastSearchContext, string.Empty,
+                        FindAndReplaceMode.FindOnly, SearchDirection.Previous), true);
+                }),
                 new KeyboardCommand<KeyRoutedEventArgs>(VirtualKey.Escape, (args) => { OnEscapeKeyDown(); }, shouldHandle: false, shouldSwallow: true)
             });
         }
@@ -487,6 +509,7 @@
             _loaded = false;
             if (_chunkedDocument != null && !ReferenceEquals(_chunkedDocument, textFile.ChunkedDocument))
             {
+                ChunkedTextEditorView.Reset();
                 _chunkedDocument.Dispose();
             }
             _chunkedDocument = textFile.ChunkedDocument;
@@ -529,7 +552,7 @@
         {
             if (IsChunkedDocument)
             {
-                await ChunkedTextEditorView.InitializeAsync(_chunkedDocument);
+                await ChunkedTextEditorView.InitializeAsync(_chunkedDocument, GetLineEnding(), TextEditorCore);
             }
         }
 
@@ -539,17 +562,49 @@
             {
                 if (IsChunkedDocument)
                 {
-                    var resolvedEncoding = await FileSystemUtility.GetEncodingForChunkedDocumentAsync(EditingFile, encoding);
-                    var document = await ChunkedTextDocument.CreateAsync(EditingFile, resolvedEncoding);
-                    var firstChunk = await document.GetChunkAsync(0);
-                    var properties = await EditingFile.GetBasicPropertiesAsync();
-                    var chunkedTextFile = new TextFile(string.Empty, resolvedEncoding,
-                        LineEndingUtility.GetLineEndingTypeFromText(firstChunk), properties.DateModified.ToFileTime())
+                    await _chunkedFileOperation.WaitAsync();
+                    try
                     {
-                        ChunkedDocument = document
-                    };
-                    Init(chunkedTextFile, EditingFile, clearUndoQueue: false);
-                    await InitializeChunkedDocumentAsync();
+                        if (_chunkedDocument == null) return;
+                        ChunkedTextEditorView.SetReadOnly(true);
+                        ChunkedTextEditorView.CancelSearch();
+                        var file = EditingFile;
+                        var resolvedEncoding = await FileSystemUtility.GetEncodingForChunkedDocumentAsync(file, encoding);
+                        var document = await ChunkedTextDocument.CreateAsync(file, resolvedEncoding);
+                        TextFile chunkedTextFile;
+                        try
+                        {
+                            var firstChunk = await document.GetChunkAsync(0);
+                            var properties = await file.GetBasicPropertiesAsync();
+                            chunkedTextFile = new TextFile(string.Empty, resolvedEncoding,
+                                LineEndingUtility.GetLineEndingTypeFromText(firstChunk), properties.DateModified.ToFileTime())
+                            {
+                                ChunkedDocument = document
+                            };
+                        }
+                        catch
+                        {
+                            document.Dispose();
+                            throw;
+                        }
+                        if (_chunkedDocument == null)
+                        {
+                            document.Dispose();
+                            return;
+                        }
+                        Init(chunkedTextFile, file, clearUndoQueue: false);
+                        await InitializeChunkedDocumentAsync();
+                    }
+                    finally
+                    {
+                        ChunkedTextEditorView.SetReadOnly(false);
+                        _chunkedFileOperation.Release();
+                    }
+                    LineEndingChanged?.Invoke(this, EventArgs.Empty);
+                    EncodingChanged?.Invoke(this, EventArgs.Empty);
+                    FileModificationState = FileModificationState.Untouched;
+                    StartCheckingFileStatusPeriodically();
+                    HideGoToControl();
                     FileReloaded?.Invoke(this, EventArgs.Empty);
                     return;
                 }
@@ -590,9 +645,36 @@
             TextEditorCore.ClearUndoQueue();
         }
 
-        public void RevertAllChanges()
+        public async void RevertAllChanges()
         {
-            Init(LastSavedSnapshot, EditingFile, clearUndoQueue: false);
+            if (IsChunkedDocument)
+            {
+                await _chunkedFileOperation.WaitAsync();
+                try
+                {
+                    if (_chunkedDocument == null) return;
+                    ChunkedTextEditorView.SetReadOnly(true);
+                    ChunkedTextEditorView.CancelSearch();
+                    await _chunkedDocument.RevertChangesAsync();
+                    await InitializeChunkedDocumentAsync();
+                    IsModified = false;
+                }
+                catch (Exception ex)
+                {
+                    LoggingService.LogError($"[{nameof(TextEditor)}] {ex.Message}");
+                    NotificationCenter.Instance.PostNotification(ex.Message, 2500);
+                    return;
+                }
+                finally
+                {
+                    ChunkedTextEditorView.SetReadOnly(false);
+                    _chunkedFileOperation.Release();
+                }
+            }
+            else
+            {
+                Init(LastSavedSnapshot, EditingFile, clearUndoQueue: false);
+            }
             ChangeReverted?.Invoke(this, EventArgs.Empty);
         }
 
@@ -749,8 +831,8 @@
         {
             if (IsChunkedDocument)
             {
-                startLine = endLine = startColumn = endColumn = 1;
-                selected = lineCount = 0;
+                ChunkedTextEditorView.GetLineColumnSelection(out startLine, out endLine,
+                    out startColumn, out endColumn, out selected, out lineCount);
                 return;
             }
             TextEditorCore.GetLineColumnSelection(
@@ -782,24 +864,55 @@
         {
             if (Mode == TextEditorMode.DiffPreview) CloseSideBySideDiffViewer();
             var wasChunked = IsChunkedDocument;
-            TextFile textFile = await SaveContentToFileAsync(file); // Will throw if not succeeded
-            if (wasChunked)
+            var line = 1;
+            var column = 1;
+            if (wasChunked) await _chunkedFileOperation.WaitAsync();
+            try
             {
-                file = await StorageFile.GetFileFromPathAsync(file.Path);
+                if (wasChunked)
+                {
+                    if (_chunkedDocument == null) throw new ObjectDisposedException(nameof(TextEditor));
+                    ChunkedTextEditorView.SetReadOnly(true);
+                    ChunkedTextEditorView.CancelSearch();
+                    ChunkedTextEditorView.GetLineColumnSelection(out line, out _, out column, out _, out _, out _);
+                }
+                var textFile = await SaveContentToFileAsync(file);
+                if (wasChunked)
+                {
+                    if (_chunkedDocument == null)
+                    {
+                        textFile.ChunkedDocument.Dispose();
+                        return;
+                    }
+                    file = textFile.ChunkedDocument.SourceFile;
+                }
+                FileModificationState = FileModificationState.Untouched;
+                Init(textFile, file, clearUndoQueue: false, resetText: false);
+                if (wasChunked)
+                {
+                    await InitializeChunkedDocumentAsync();
+                    await ChunkedTextEditorView.GoToAsync(line, column, focus: false);
+                }
+                FileSaved?.Invoke(this, EventArgs.Empty);
+                StartCheckingFileStatusPeriodically();
             }
-            FileModificationState = FileModificationState.Untouched;
-            Init(textFile, file, clearUndoQueue: false, resetText: false);
-            if (wasChunked) await InitializeChunkedDocumentAsync();
-            FileSaved?.Invoke(this, EventArgs.Empty);
-            StartCheckingFileStatusPeriodically();
+            finally
+            {
+                if (wasChunked)
+                {
+                    ChunkedTextEditorView.SetReadOnly(false);
+                    _chunkedFileOperation.Release();
+                }
+            }
         }
 
         private async Task<TextFile> SaveContentToFileAsync(StorageFile file)
         {
             if (IsChunkedDocument)
             {
-                await SaveChunkedDocumentAsync(file);
-                var chunkedEncoding = RequestedEncoding ?? _chunkedDocument.Encoding;
+                var document = _chunkedDocument;
+                var chunkedEncoding = RequestedEncoding ?? document.Encoding;
+                await SaveChunkedDocumentAsync(document, file);
                 var savedFile = await StorageFile.GetFileFromPathAsync(file.Path);
                 var modifiedTime = await FileSystemUtility.GetDateModifiedAsync(savedFile);
                 return new TextFile(string.Empty, chunkedEncoding, LastSavedSnapshot.LineEnding, modifiedTime)
@@ -816,11 +929,11 @@
             return new TextFile(text, encoding, lineEnding, newFileModifiedTime);
         }
 
-        private async Task SaveChunkedDocumentAsync(StorageFile file)
+        private static async Task SaveChunkedDocumentAsync(ChunkedTextDocument document, StorageFile file)
         {
-            if (!string.Equals(_chunkedDocument.SourceFile.Path, file.Path, StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(document.SourceFile.Path, file.Path, StringComparison.OrdinalIgnoreCase))
             {
-                await _chunkedDocument.SaveAsAsync(file);
+                await document.SaveAsAsync(file);
                 return;
             }
 
@@ -829,7 +942,7 @@
             var temporaryFile = await folder.CreateFileAsync($".{file.Name}.{Guid.NewGuid():N}.tmp", CreationCollisionOption.FailIfExists);
             try
             {
-                await _chunkedDocument.SaveAsAsync(temporaryFile);
+                await document.SaveAsAsync(temporaryFile);
                 await temporaryFile.MoveAndReplaceAsync(file);
             }
             catch
@@ -978,12 +1091,12 @@
             else if (FindAndReplacePlaceholder != null && FindAndReplacePlaceholder.Visibility == Visibility.Visible)
             {
                 HideFindAndReplaceControl();
-                TextEditorCore.Focus(FocusState.Programmatic);
+                FocusEditorInput();
             }
             else if (GoToPlaceholder != null && GoToPlaceholder.Visibility == Visibility.Visible)
             {
                 HideGoToControl();
-                TextEditorCore.Focus(FocusState.Programmatic);
+                FocusEditorInput();
             }
         }
 
@@ -1039,6 +1152,23 @@
             FontZoomFactorChanged?.Invoke(this, EventArgs.Empty);
         }
 
+        private void TextEditorCore_OnFontSizeChanged(object sender, double e)
+        {
+            if (IsChunkedDocument) ChunkedTextEditorView.UpdateAppearance();
+        }
+
+        private void TextEditorCore_OnRenderingSettingsChanged(object sender, EventArgs e)
+        {
+            if (!IsChunkedDocument) return;
+            ChunkedTextEditorView.SetLineNumbers(TextEditorCore.DisplayLineNumbers);
+            ChunkedTextEditorView.SetLineHighlighter(TextEditorCore.DisplayLineHighlighter);
+        }
+
+        private void TextEditorCore_OnTextWrappingChanged(object sender, TextWrapping e)
+        {
+            if (IsChunkedDocument) ChunkedTextEditorView.UpdateAppearance();
+        }
+
         private void TextEditorCore_OnKeyDown(object sender, KeyRoutedEventArgs e)
         {
             var ctrl = Window.Current.CoreWindow.GetKeyState(VirtualKey.Control);
@@ -1092,8 +1222,7 @@
 
         public void ShowFindAndReplaceControl(bool showReplaceBar)
         {
-            if (IsChunkedDocument) return;
-            if (!TextEditorCore.IsEnabled || Mode != TextEditorMode.Editing)
+            if (!IsEditorEnabled() || Mode != TextEditorMode.Editing)
             {
                 return;
             }
@@ -1117,7 +1246,8 @@
                 FindAndReplacePlaceholder.Show();
             }
 
-            findAndReplace.Focus(TextEditorCore.GetSearchString(), FindAndReplaceMode.FindOnly);
+            var searchText = IsChunkedDocument ? ChunkedTextEditorView.GetSearchString() : TextEditorCore.GetSearchString();
+            findAndReplace.Focus(searchText, FindAndReplaceMode.FindOnly);
         }
 
         public void HideFindAndReplaceControl()
@@ -1127,8 +1257,8 @@
 
         private async void FindAndReplaceControl_OnFindAndReplaceButtonClicked(object sender, FindAndReplaceEventArgs e)
         {
-            TextEditorCore.Focus(FocusState.Programmatic);
-            InitiateFindAndReplace(e, out bool found);
+            if (!IsChunkedDocument) TextEditorCore.Focus(FocusState.Programmatic);
+            var found = await InitiateFindAndReplaceAsync(e, sender is Button);
 
             // In case user hit "enter" key in search box instead of clicking on search button or hit F3
             // We should re-focus on FindAndReplaceControl to make the next search "flows"
@@ -1139,64 +1269,59 @@
                     // Wait for layout to refresh (ScrollViewer scroll to the found text) before focusing
                     await Task.Delay(10);
                 }
-                FindAndReplaceControl.Focus(string.Empty, e.FindAndReplaceMode);
+                if (FindAndReplacePlaceholder?.Visibility == Visibility.Visible)
+                    FindAndReplaceControl.Focus(string.Empty, e.FindAndReplaceMode);
             }
         }
 
-        private void InitiateFindAndReplace(FindAndReplaceEventArgs findAndReplaceEventArgs, out bool found)
+        private async Task<bool> InitiateFindAndReplaceAsync(FindAndReplaceEventArgs request, bool focusResult)
         {
-            found = false;
-
-            if (string.IsNullOrEmpty(findAndReplaceEventArgs.SearchContext.SearchText)) return;
-
-            bool regexError = false;
-
+            if (string.IsNullOrEmpty(request.SearchContext.SearchText)) return false;
             if (FindAndReplacePlaceholder?.Visibility == Visibility.Visible)
-                _lastSearchContext = findAndReplaceEventArgs.SearchContext;
+                _lastSearchContext = request.SearchContext;
 
-            switch (findAndReplaceEventArgs.FindAndReplaceMode)
+            bool found;
+            bool regexError;
+            if (IsChunkedDocument)
             {
-                case FindAndReplaceMode.FindOnly:
-                    found = findAndReplaceEventArgs.SearchDirection == SearchDirection.Next
-                        ? TextEditorCore.TryFindNextAndSelect(
-                            findAndReplaceEventArgs.SearchContext,
-                            stopAtEof: false,
-                            out regexError)
-                        : TextEditorCore.TryFindPreviousAndSelect(
-                            findAndReplaceEventArgs.SearchContext,
-                            stopAtBof: false,
-                            out regexError);
-                    break;
-                case FindAndReplaceMode.Replace:
-                    found = findAndReplaceEventArgs.SearchDirection == SearchDirection.Next
-                        ? TextEditorCore.TryFindNextAndReplace(
-                            findAndReplaceEventArgs.SearchContext,
-                            findAndReplaceEventArgs.ReplaceText,
-                            out regexError)
-                        : TextEditorCore.TryFindPreviousAndReplace(
-                            findAndReplaceEventArgs.SearchContext,
-                            findAndReplaceEventArgs.ReplaceText,
-                            out regexError);
-                    break;
-                case FindAndReplaceMode.ReplaceAll:
-                    found = TextEditorCore.TryFindAndReplaceAll(
-                        findAndReplaceEventArgs.SearchContext,
-                        findAndReplaceEventArgs.ReplaceText,
-                        out regexError);
-                    break;
-            }
-
-            if (!found)
-            {
-                if (findAndReplaceEventArgs.SearchContext.UseRegex && regexError)
+                try
                 {
-                    NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("FindAndReplace_NotificationMsg_InvalidRegex"), 1500);
+                    var result = await ChunkedTextEditorView.SearchAsync(request, focusResult);
+                    if (result.Superseded) return false;
+                    found = result.Match.HasValue;
+                    regexError = result.RegexError;
                 }
-                else
+                catch (Exception ex)
                 {
-                    NotificationCenter.Instance.PostNotification(_resourceLoader.GetString("FindAndReplace_NotificationMsg_NotFound"), 1500);
+                    LoggingService.LogError($"[{nameof(TextEditor)}] {ex.Message}");
+                    NotificationCenter.Instance.PostNotification(ex.Message, 2500);
+                    return false;
                 }
             }
+            else
+            {
+                var context = request.SearchContext;
+                var next = request.SearchDirection == SearchDirection.Next;
+                switch (request.FindAndReplaceMode)
+                {
+                    case FindAndReplaceMode.FindOnly:
+                        found = next ? TextEditorCore.TryFindNextAndSelect(context, false, out regexError)
+                            : TextEditorCore.TryFindPreviousAndSelect(context, false, out regexError);
+                        break;
+                    case FindAndReplaceMode.Replace:
+                        found = next ? TextEditorCore.TryFindNextAndReplace(context, request.ReplaceText, out regexError)
+                            : TextEditorCore.TryFindPreviousAndReplace(context, request.ReplaceText, out regexError);
+                        break;
+                    default:
+                        found = TextEditorCore.TryFindAndReplaceAll(context, request.ReplaceText, out regexError);
+                        break;
+                }
+            }
+
+            if (!found || regexError)
+                NotificationCenter.Instance.PostNotification(_resourceLoader.GetString(
+                    regexError ? "FindAndReplace_NotificationMsg_InvalidRegex" : "FindAndReplace_NotificationMsg_NotFound"), 1500);
+            return found && !regexError;
         }
 
         private void FindAndReplacePlaceholder_Closed(object sender, InAppNotificationClosedEventArgs e)
@@ -1207,13 +1332,12 @@
         private void FindAndReplaceControl_OnDismissKeyDown(object sender, RoutedEventArgs e)
         {
             FindAndReplacePlaceholder?.Dismiss();
-            TextEditorCore.Focus(FocusState.Programmatic);
+            FocusEditorInput();
         }
 
         public void ShowGoToControl()
         {
-            if (IsChunkedDocument) return;
-            if (!TextEditorCore.IsEnabled || Mode != TextEditorMode.Editing) return;
+            if (!IsEditorEnabled() || Mode != TextEditorMode.Editing) return;
 
             FindAndReplacePlaceholder?.Dismiss();
 
@@ -1239,15 +1363,21 @@
             GoToPlaceholder?.Dismiss();
         }
 
-        private void GoToControl_OnGoToButtonClicked(object sender, GoToEventArgs e)
+        private async void GoToControl_OnGoToButtonClicked(object sender, GoToEventArgs e)
         {
             var found = false;
 
-            if (int.TryParse(e.SearchLine, out var line))
+            try
             {
-                found = TextEditorCore.GoTo(line);
+                if (int.TryParse(e.SearchLine, out var line))
+                    found = IsChunkedDocument ? await ChunkedTextEditorView.GoToAsync(line) : TextEditorCore.GoTo(line);
+            }
+            catch (Exception ex)
+            {
+                LoggingService.LogError($"[{nameof(TextEditor)}] {ex.Message}");
             }
 
+            if (GoToPlaceholder?.Visibility != Visibility.Visible) return;
             if (!found)
             {
                 GoToControl.Focus();
@@ -1256,7 +1386,7 @@
             else
             {
                 HideGoToControl();
-                TextEditorCore.Focus(FocusState.Programmatic);
+                if (!IsChunkedDocument) TextEditorCore.Focus(FocusState.Programmatic);
             }
         }
 
@@ -1268,7 +1398,13 @@
         private void GoToControl_OnDismissKeyDown(object sender, RoutedEventArgs e)
         {
             GoToPlaceholder.Dismiss();
-            TextEditorCore.Focus(FocusState.Programmatic);
+            FocusEditorInput();
+        }
+
+        private void FocusEditorInput()
+        {
+            if (IsChunkedDocument) ChunkedTextEditorView.FocusEditor();
+            else TextEditorCore.Focus(FocusState.Programmatic);
         }
     }
 }
